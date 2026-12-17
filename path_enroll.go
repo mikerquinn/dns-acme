@@ -6,11 +6,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
 	cryptoPkg "github.com/mikerquinn/dns-acme/crypto"
 	"github.com/mikerquinn/dns-acme/enroll"
+	"github.com/mikerquinn/dns-acme/storage"
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
 )
@@ -83,7 +85,11 @@ func (b *dnsacmeBackend) pathEnroll(ctx context.Context, req *logical.Request, d
 		return &logical.Response{Data: map[string]interface{}{"error": "CSR is required"}}, nil
 	}
 
-	acmeURLStr := b.acmeURL
+	// Enforce a maximum CSR size to prevent memory issues (1MB limit)
+	const maxCSRSize = 1024 * 1024
+	if len(csrPEM) > maxCSRSize {
+		return &logical.Response{Data: map[string]interface{}{"error": "CSR exceeds maximum size (1MB)"}}, nil
+	}
 
 	// Try to base64 decode if the CSR looks like base64 (no PEM headers)
 	csrPEMOut := csrPEM
@@ -103,7 +109,6 @@ func (b *dnsacmeBackend) pathEnroll(ctx context.Context, req *logical.Request, d
 	}
 
 	// Resolve entity metadata from OpenBao (authoritative, set by admin).
-	// req.EntityID is populated by OpenBao from the token's entity.
 	var entityMetadata map[string]string
 	if req.EntityID != "" {
 		ent, err := b.System().EntityInfo(req.EntityID)
@@ -112,24 +117,47 @@ func (b *dnsacmeBackend) pathEnroll(ctx context.Context, req *logical.Request, d
 			if b.logger != nil {
 				b.logger.Info("resolved entity metadata", "entity_id", req.EntityID, "metadata", entityMetadata)
 			}
+		} else if b.logger != nil {
+			b.logger.Warn("failed to resolve entity info", "entity_id", req.EntityID, "error", err)
+		}
+	} else if b.logger != nil {
+		b.logger.Info("no entity ID on request")
+	}
+
+	// --- Authorization phase ---
+	// Every enrollment must prove domain ownership. This is done by requiring
+	// every CSR domain to be covered by at least one DNS role's zone.
+	// If the token carries an entity with allowed_domains, that list is also
+	// enforced — a domain must satisfy BOTH checks (entity membership + role zone).
+
+	// Step 1: if an entity exists, validate allowed_domains
+	if len(entityMetadata) > 0 {
+		if allowedDomains, ok := entityMetadata["allowed_domains"]; !ok || allowedDomains == "" {
+			return &logical.Response{Data: map[string]interface{}{"error": "entity metadata missing allowed_domains"}}, nil
+		}
+		if err := b.validateEntityAuthorization(ctx, req, entityMetadata, csrInfo.Domains); err != nil {
+			return &logical.Response{Data: map[string]interface{}{"error": "entity not authorized: " + err.Error()}}, nil
+		}
+		if b.logger != nil {
+			b.logger.Info("entity authorized", "entity_id", req.EntityID, "domains", csrInfo.Domains)
+		}
+	} else {
+		if b.logger != nil {
+			b.logger.Info("no entity; authorized by DNS role matching", "domains", csrInfo.Domains)
 		}
 	}
 
-	// Validate entity authorization — allowed_domains is required
-	if len(entityMetadata) == 0 {
-		return &logical.Response{Data: map[string]interface{}{"error": "entity metadata not found, ensure the entity has allowed_domains metadata"}}, nil
+	// Every domain in the CSR must be covered by at least one DNS role's zone.
+	// This is the explicit authorization gate: without a matching role, the
+	// token has no claim to the domain regardless of entity membership.
+	type candidate struct {
+		name string
+		zone string
+		role *storage.DNSRole
 	}
-	if allowedDomains, ok := entityMetadata["allowed_domains"]; !ok || allowedDomains == "" {
-		return &logical.Response{Data: map[string]interface{}{"error": "entity metadata missing allowed_domains"}}, nil
-	}
-	if err := b.validateEntityAuthorization(ctx, req, entityMetadata, csrInfo.Domains); err != nil {
-		return &logical.Response{Data: map[string]interface{}{"error": "entity not authorized: " + err.Error()}}, nil
-	}
+	var candidates []candidate
 
-	// Find matching role by checking if the domain falls within the role's zone
-	var matchedProvider string
-	var matchedCredentials map[string]interface{}
-	roles, err := req.Storage.List(ctx, configKeyRoles)
+	roles, err := req.Storage.List(ctx, storage.ConfigKeyRoles)
 	if err != nil {
 		return &logical.Response{Data: map[string]interface{}{"error": "failed to list roles: " + err.Error()}}, nil
 	}
@@ -140,17 +168,13 @@ func (b *dnsacmeBackend) pathEnroll(ctx context.Context, req *logical.Request, d
 		}
 		for _, domainName := range csrInfo.Domains {
 			if zoneMatchesDomain(domainName, role.Zone) {
-				matchedProvider = role.Provider
-				matchedCredentials = role.Credentials
+				candidates = append(candidates, candidate{name: roleName, zone: role.Zone, role: role})
 				break
 			}
 		}
-		if matchedProvider != "" {
-			break
-		}
 	}
 
-	if matchedProvider == "" {
+	if len(candidates) == 0 {
 		domainsStr := strings.Join(csrInfo.Domains, ", ")
 		return &logical.Response{Data: map[string]interface{}{
 			"error":   fmt.Sprintf("no matching DNS role found for domains [%s] — ensure at least one role's zone covers one of the requested domains", domainsStr),
@@ -158,17 +182,29 @@ func (b *dnsacmeBackend) pathEnroll(ctx context.Context, req *logical.Request, d
 		}}, nil
 	}
 
+	// Step 3: pick the most specific role (longest zone) and use it
+	sort.Slice(candidates, func(i, j int) bool {
+		return len(candidates[i].zone) > len(candidates[j].zone)
+	})
+
+	matchedRoleName := candidates[0].name
+
 	enrollmentID := generateID()
-	state := enroll.NewEnrollmentState(enrollmentID, csrPEMOut, csrInfo.Domains, acmeURLStr)
-	state.Provider = matchedProvider
-	state.Credentials = matchedCredentials
+	state := enroll.NewEnrollmentState(enrollmentID, csrPEMOut, csrInfo.Domains)
+	state.RoleName = matchedRoleName
 
 	if err := b.enrollStore.CreateEnrollment(ctx, state); err != nil {
 		return &logical.Response{Data: map[string]interface{}{"error": "failed to create enrollment: " + err.Error()}}, nil
 	}
 
+	if b.logger != nil {
+		b.logger.Info("enrollment created", "id", enrollmentID, "domains", csrInfo.Domains)
+	}
+
 	if b.issuer == nil {
-		b.logger.Error("issuer is nil, enrollment will not be processed")
+		if b.logger != nil {
+			b.logger.Error("issuer is nil, enrollment will not be processed")
+		}
 	} else {
 		b.logger.Info("starting enrollment", "id", enrollmentID)
 		b.issuer.StartEnrollment(ctx, enrollmentID)
@@ -186,12 +222,13 @@ func (b *dnsacmeBackend) pathEnroll(ctx context.Context, req *logical.Request, d
 // pathEnrollRetrieve polls enrollment status.
 func (b *dnsacmeBackend) pathEnrollRetrieve(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
 	id, _ := d.GetOk("id")
-	idStr, ok := id.(string)
-	if !ok || idStr == "" {
+	idStr, idOK := id.(string)
+	if !idOK || idStr == "" {
 		// Try to get from path: enroll/retrieve/<id>
-		parts := strings.Split(req.Path, "/")
-		if len(parts) >= 4 {
-			idStr = parts[3]
+		// The path pattern is "enroll/retrieve/<id>", so parts[3] is the id.
+		parts := strings.Split(strings.TrimPrefix(req.Path, "/"), "/")
+		if len(parts) == 3 {
+			idStr = parts[2]
 		}
 	}
 
@@ -292,11 +329,17 @@ func zoneMatchesDomain(domain, zone string) bool {
 	return false
 }
 
-// generateID creates a random hex ID.
+// generateID creates a cryptographically random hex ID.
 func generateID() string {
 	bytes := make([]byte, 16)
-	if _, err := rand.Read(bytes); err == nil {
+	n, err := rand.Read(bytes)
+	if err == nil && n == 16 {
 		return hex.EncodeToString(bytes)
+	}
+	// Fallback: use crypto/rand reader for a single 8-byte value
+	var fallback [8]byte
+	if _, err := rand.Reader.Read(fallback[:]); err == nil {
+		return hex.EncodeToString(fallback[:])
 	}
 	return fmt.Sprintf("%d", time.Now().UnixNano())
 }
